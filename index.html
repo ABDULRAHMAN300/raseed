@@ -1877,7 +1877,7 @@ function catForm(c, kindPreset) {
   $$('[data-cc]').forEach(b => b.onclick = () => { $$('[data-cc]').forEach(x => x.classList.remove('on')); b.classList.add('on'); color = b.dataset.cc; $('#cPick').innerHTML = pickHTML(); bindPick(); refresh(); });
   bindPick(); $('#cI').oninput = refresh;
   $('#cS').onclick = () => { const name = $('#cN').value.trim(); if (!name) { toast('أدخل الاسم'); return; } upsert('categories', { ...c, name, icon: $('#cI').value.trim() || icon || 'tag', color, kind }); catsSheet(); };
-  if ($('#cD')) $('#cD').onclick = () => { if (live('categories').filter(x => x.kind === c.kind).length <= 1) { toast('يجب إبقاء فئة واحدة على الأقل'); return; } removeItem('categories', c.id); catsSheet(); };
+  if ($('#cD')) $('#cD').onclick = () => { if (live('categories').filter(x => x.kind === c.kind).length <= 1) { toast('يجب إبقاء فئة واحدة على الأقل'); return; } removeItem('categories', c.id); catsSheet(); if (orphanScan().n) orphanSheet(); };
   $('#cB').onclick = catsSheet;
 }
 /* ============ PRIVACY MODE ============ */
@@ -1944,7 +1944,7 @@ function openReport() {
 function f0(s) { const [y, m, d] = s.split('-'); return `${+d}/${+m}/${y}`; }
 
 /* ============ AUTO UPDATE ============ */
-const APP_VERSION = '2026.11.22-1';
+const APP_VERSION = '2026.12.24-1';
 let updChecking = false;
 async function checkUpdate() {
   if (updChecking || location.protocol !== 'https:') return; updChecking = true;
@@ -2022,8 +2022,11 @@ function normalizeState() {
   if (!Array.isArray(state.categories) || !state.categories.length) state.categories = defaultCats();
   for (const c of COLS) state[c] = Array.isArray(state[c]) ? state[c] : [];
   state.settings = state.settings || { updatedAt: 0 };
-  if (!state.categories.some(c => c.id === 'c_teach' || (c.kind === 'income' && c.name.trim() === 'مستحقات تدريس')))
-    state.categories.push({ id: 'c_teach', name: 'مستحقات تدريس', icon: 'graduation-cap', kind: 'income', color: '#F29B0C', updatedAt: 1 });
+  if (!state.settings.teach) { // offered once; if the user deletes it, it stays deleted
+    if (!state.categories.some(c => c.id === 'c_teach' || (c.kind === 'income' && c.name.trim() === 'مستحقات تدريس')))
+      state.categories.push({ id: 'c_teach', name: 'مستحقات تدريس', icon: 'graduation-cap', kind: 'income', color: '#F29B0C', updatedAt: 1 });
+    state.settings.teach = 1;
+  }
   state.v = 3;
 }
 function loadState() {
@@ -2158,7 +2161,7 @@ function finishOnboard() {
   if (!hasData()) saveLocal();
   READY = true; $('#welcome').classList.add('hidden'); $('#app').classList.remove('hidden');
   if (!STARTED) { STARTED = true; restorePeriod(); }
-  render(); persistStorage(); gateBio(handleDeepLink);
+  render(); persistStorage(); gateBio(() => { handleDeepLink(); orphanAuto(); });
 }
 async function startApp() {
   await loadBackupKey();
@@ -2471,8 +2474,63 @@ async function bioEnroll() {
   ls.set(BIO_KEY, b64(cred.rawId)); BIO_OK = true;
 }
 
+/* ============ v3: CLEAN-UP — items whose category is not in the user's list ============ */
+// "Other categories" = any category that is not in the live list (deleted by the user, or no longer present).
+const DEF_CAT_NAMES = Object.fromEntries([...defaultCats(), { id: 'c_teach', name: 'مستحقات تدريس' }].map(c => [c.id, c.name]));
+const ORPH_COLS = ['tx', 'rec', 'budgets'];
+const nItems = n => n === 1 ? 'عنصر واحد' : n === 2 ? 'عنصرين' : n <= 10 ? n + ' عناصر' : n + ' عنصرًا';
+function orphanScan() {
+  const ok = new Set(live('categories').map(c => c.id)), g = {}; let n = 0;
+  for (const col of ORPH_COLS) for (const x of state[col]) {
+    if (x.deleted || ok.has(x.catId)) continue;
+    const c = state.categories.find(c => c.id === x.catId), name = (c && c.name) || DEF_CAT_NAMES[x.catId] || 'غير مصنّف';
+    const o = g[name] = g[name] || { name, color: (c && c.color) || '#999', icon: (c && c.icon) || 'tag', tx: 0, rec: 0, budgets: 0, sum: 0 };
+    o[col]++; n++; if (col === 'tx' && !x.skipped) o.sum += x.amount || 0;
+  }
+  return { n, groups: Object.values(g).sort((a, b) => (b.tx + b.rec + b.budgets) - (a.tx + a.rec + a.budgets)) };
+}
+function orphanSheet() {
+  const s = orphanScan();
+  if (!s.n) { openSheet(`<h3>لا شيء للحذف</h3><div class="note">كل عملياتك وميزانياتك ومتكرراتك تابعة لأنواع قائمتك الحالية.</div><button class="btn" id="orOk">تم</button>`); $('#orOk').onclick = closeSheet; return; }
+  const T = s.groups.reduce((a, o) => ({ tx: a.tx + o.tx, rec: a.rec + o.rec, budgets: a.budgets + o.budgets }), { tx: 0, rec: 0, budgets: 0 });
+  const parts = o => [o.tx ? o.tx + ' عملية' : '', o.rec ? o.rec + ' متكررة' : '', o.budgets ? o.budgets + ' ميزانية' : ''].filter(Boolean).join(' · ');
+  openSheet(`<h3>عمليات أنواع ليست في قائمتك</h3>
+    <div class="note">هذه العناصر تتبع أنواعًا حذفتَها أو لم تعد في قائمة «الأنواع». حذفها يزيلها من كل المجاميع والتقارير. أنواعك الحالية وعملياتها لا تتأثر.</div>
+    <div class="list" style="margin-bottom:12px">${s.groups.map(o => `<div class="row">${tile(o.icon, o.color, 38)}<div class="mid"><div class="t">${esc(o.name)}</div><div class="s">${parts(o)}</div></div>${o.sum ? `<div class="amt"><span class="num">${fmt(o.sum)}</span></div>` : ''}</div>`).join('')}</div>
+    <div class="note"><b>الإجمالي: ${parts(T)}.</b> بعد الحذف يمكنك التراجع من الإعدادات خلال يومين، ثم يصبح الحذف نهائيًا.</div>
+    <div class="btns"><button class="btn danger" id="orDel">حذف ${nItems(s.n)}</button><button class="btn ghost" id="orBk">${I('shield-check', 18)} احفظ نسخة احتياطية أولًا</button><button class="btn ghost" id="orNo">ليس الآن</button></div>`);
+  $('#orDel').onclick = orphanDelete;
+  $('#orBk').onclick = () => { closeSheet(); downloadBackup(); };
+  $('#orNo').onclick = () => { ls.set('rs_orph_ask', s.n); closeSheet(); };
+}
+function orphanDelete() {
+  const ok = new Set(live('categories').map(c => c.id)), now = Date.now(), ids = {}; let n = 0;
+  for (const col of ORPH_COLS) { ids[col] = []; for (const x of state[col]) if (!x.deleted && !ok.has(x.catId)) { x.deleted = true; x.updatedAt = now; ids[col].push(x.id); n++; } }
+  ls.set('rs_orph_undo', { at: now, ids }); ls.del('rs_orph_ask');
+  closeSheet(); changed();
+  toastAction('حُذف ' + nItems(n) + ' من الأنواع الأخرى', 'تراجع', orphanUndo);
+}
+function orphanUndoInfo() {
+  const u = ls.get('rs_orph_undo'); if (!u || !u.ids) return null;
+  const end = u.at + 2 * 864e5 - 36e5; if (Date.now() > end) { ls.del('rs_orph_undo'); return null; }
+  let n = 0; for (const col of ORPH_COLS) { const set = new Set(u.ids[col] || []); for (const x of state[col]) if (x.deleted && set.has(x.id)) n++; }
+  if (!n) return null; const d = new Date(end);
+  return { n, until: dShort(ymd(d)) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) };
+}
+function orphanUndo() {
+  const u = ls.get('rs_orph_undo'); if (!u || !u.ids) return; const now = Date.now(); let n = 0;
+  for (const col of ORPH_COLS) { const set = new Set(u.ids[col] || []); for (const x of state[col]) if (x.deleted && set.has(x.id)) { x.deleted = false; x.updatedAt = now; n++; } }
+  ls.del('rs_orph_undo'); changed(); toast(n ? 'أُعيد ' + nItems(n) : 'لا شيء لإرجاعه');
+}
+// asked once per set: opening the app with items from other categories shows the sheet; «ليس الآن» silences it until the count changes
+function orphanAuto() {
+  if ($('#sheetHost').innerHTML) return; const n = orphanScan().n;
+  if (n && ls.get('rs_orph_ask') !== n) orphanSheet();
+}
+
 /* ============ v3: SETTINGS ============ */
 function settingsSheet() {
+  const orphN = orphanScan().n, orphU = orphanUndoInfo();
   const last = ls.get('rs_lastbackup'), old = oldCaches().length, md = { auto: 'تلقائي', dark: 'داكن', light: 'فاتح' }[modePref()];
   const row = (id, ic, c, title, sub = '', cls = '') => `<button class="srow ${cls}" id="${id}"><span class="si" style="--c:${c}">${I(ic, 19)}</span><span class="st"><b>${title}</b>${sub ? `<small>${sub}</small>` : ''}</span>${I('chevron-left', 17)}</button>`;
   openSheet(`<h3>الإعدادات</h3>
@@ -2491,6 +2549,8 @@ function settingsSheet() {
     <div class="sgl">البيانات</div><div class="sgrp">
       ${row('sPdf', 'printer', 'var(--c2)', 'تقرير المدة', 'PDF أو طباعة')}
       ${row('sCsv', 'file-down', 'var(--c1)', 'تصدير العمليات CSV', 'ملف غير مشفّر يفتح في Excel')}
+      ${row('sOrph', 'trash-2', 'var(--c4)', 'حذف عمليات الأنواع الأخرى', orphN ? nItems(orphN) + ' تتبع أنواعًا ليست في قائمتك' : 'لا يوجد: كل العمليات تابعة لأنواعك')}
+      ${orphU ? row('sOrphU', 'refresh-cw', 'var(--c2)', 'تراجع عن الحذف الأخير', 'يعيد ' + nItems(orphU.n) + ' — متاح حتى ' + orphU.until) : ''}
       ${row('sWipe', 'trash-2', 'var(--exp)', 'حذف كل البيانات من هذا الجهاز', '', 'danger')}</div>
     <div class="about">رصيد · الإصدار <span dir="ltr">${APP_VERSION}</span><br>بياناتك محفوظة على هذا الجهاز فقط، بلا حساب وبلا خادم.</div>`);
   $('#sBk').onclick = () => { closeSheet(); downloadBackup(); };
@@ -2513,6 +2573,8 @@ function settingsSheet() {
     for (const x of txAll().sort((a, b) => a.date.localeCompare(b.date))) rows.push([x.date, isInc(x) ? 'دخل' : 'مصروف', cat(x.catId).name, txName(x), fmt(x.amount), isPending(x) ? (isInc(x) ? 'متوقع' : 'قادمة') : 'تمت']);
     download('raseed-' + todayS() + '.csv', '﻿' + rows.map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\n'), 'text/csv');
   };
+  $('#sOrph').onclick = orphanSheet;
+  if ($('#sOrphU')) $('#sOrphU').onclick = () => { closeSheet(); orphanUndo(); };
   $('#sWipe').onclick = () => confirmSheet('حذف كل بياناتك؟', 'تُحذف كل العمليات والإعدادات من هذا الجهاز نهائيًا ولا يمكن التراجع. احفظ نسخة احتياطية أولًا إن كنت تحتاجها.', 'حذف نهائي', async () => {
     for (const k of [STORE, BK_SALT, 'rs_lastbackup', 'rs_bk_snooze', 'rs_period', 'rs_openadd', BIO_KEY]) ls.del(k);
     try { await idbDel('bk3_key'); } catch {}
